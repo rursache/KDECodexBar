@@ -12,7 +12,8 @@ public:
     explicit PtySession(QObject *parent = nullptr);
     ~PtySession();
 
-    bool start(const QString &program, const QStringList &arguments);
+    bool start(const QString &program, const QStringList &arguments,
+               const QString &workingDirectory = QString());
     void write(const QByteArray &data);
     void close();
 
