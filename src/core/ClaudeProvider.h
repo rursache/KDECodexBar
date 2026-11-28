@@ -28,4 +28,5 @@ private:
     bool m_fetching;
     bool m_statusSent;
     int m_arrowsSent;
+    bool m_trustHandled;
 };

@@ -20,8 +20,12 @@ PtySession::~PtySession() {
     close();
 }
 
-bool PtySession::start(const QString &program, const QStringList &arguments) {
+bool PtySession::start(const QString &program, const QStringList &arguments,
+                       const QString &workingDirectory) {
     if (isRunning()) return false;
+
+    // Encode before fork — avoid Qt allocations in the child
+    const QByteArray workDirBytes = workingDirectory.toLocal8Bit();
 
     int masterFd, slaveFd;
     char slaveName[1024];
@@ -60,6 +64,10 @@ bool PtySession::start(const QString &program, const QStringList &arguments) {
         dup2(slaveFd, STDOUT_FILENO);
         dup2(slaveFd, STDERR_FILENO);
         if (slaveFd > STDERR_FILENO) ::close(slaveFd);
+
+        if (!workDirBytes.isEmpty() && chdir(workDirBytes.constData()) == -1) {
+            perror("chdir failed");
+        }
 
         // Ensure terminal env vars are set for proper TUI rendering
         // Desktop launches lack these, causing claude to show the theme picker

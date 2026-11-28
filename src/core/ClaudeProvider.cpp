@@ -10,6 +10,7 @@ ClaudeProvider::ClaudeProvider(QObject *parent)
     , m_fetching(false)
     , m_statusSent(false)
     , m_arrowsSent(0)
+    , m_trustHandled(false)
 {
     m_debounce.setSingleShot(true);
     connect(&m_debounce, &QTimer::timeout, this, &ClaudeProvider::sendStatus);
@@ -45,6 +46,7 @@ void ClaudeProvider::refresh() {
     m_fetching = true;
     m_statusSent = false;
     m_arrowsSent = 0;
+    m_trustHandled = false;
     m_buffer.clear();
     m_debounce.stop();
     m_timeout.stop();
@@ -55,7 +57,15 @@ void ClaudeProvider::refresh() {
     connect(m_session, &PtySession::dataRead, this, &ClaudeProvider::onPtyData);
     connect(m_session, &PtySession::processExited, this, &ClaudeProvider::onProcessExited);
 
-    if (!m_session->start(claudePath, {})) {
+    // Run claude in a dedicated, empty working directory. Claude Code asks
+    // for folder trust on startup; in $HOME that trust only lasts for one
+    // session, so the prompt would appear on every refresh. In a dedicated
+    // folder it is persisted after the first accept.
+    const QString workDir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                            + "/KDECodexBar/claude-workdir";
+    QDir().mkpath(workDir);
+
+    if (!m_session->start(claudePath, {}, workDir)) {
         setState(ProviderState::Error);
         cleanup();
         m_fetching = false;
@@ -115,9 +125,19 @@ void ClaudeProvider::sendStatus() {
         m_debounce.start(3000);
         return;
     }
-    if (stripped.contains("Itrustthisfolder") || stripped.contains("trustthisfolder")) {
-        m_buffer.clear();
-        m_session->write("\r");
+    // The trust dialog preselects "No, exit", so move down to
+    // "Yes, I trust this folder" before confirming.
+    // Handle it only once: the dialog redraw after the arrow key would
+    // otherwise match again and send keys into the main prompt.
+    if (!m_trustHandled &&
+        (stripped.contains("Itrustthisfolder") || stripped.contains("trustthisfolder"))) {
+        m_trustHandled = true;
+        m_session->write("\x1b[B");
+        QTimer::singleShot(300, this, [this]() {
+            if (!m_session) return;
+            m_buffer.clear();
+            m_session->write("\r");
+        });
         m_debounce.start(3000);
         return;
     }
