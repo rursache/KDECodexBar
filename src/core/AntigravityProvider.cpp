@@ -1,15 +1,20 @@
 #include "AntigravityProvider.h"
 #include <QDebug>
+#include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QRegularExpression>
 #include <QDateTime>
 #include <QNetworkReply>
+#include <QPointer>
 #include <QSslConfiguration>
 #include <QStandardPaths>
+#include <QTimer>
+#include <QtGlobal>
+#include <algorithm>
 
-static const QString kProcessName = "language_server_linux_x64"; // From user's ps aux
+static const QString kProcessName = "language_server_linux_x64"; // Legacy Antigravity 1.x fallback
 static const QString kUserStatusPath = "/exa.language_server_pb.LanguageServerService/GetUserStatus";
 static const QString kCommandModelPath = "/exa.language_server_pb.LanguageServerService/GetCommandModelConfigs";
 static const QString kUnleashPath = "/exa.language_server_pb.LanguageServerService/GetUnleashData";
@@ -26,7 +31,159 @@ AntigravityProvider::~AntigravityProvider() = default;
 void AntigravityProvider::refresh() {
     if (m_isFetching) return;
     m_isFetching = true;
+
+    // Prefer the official Antigravity CLI (`agy usage --json`) for Antigravity 2.x+,
+    // falling back to legacy local language_server process probing if unavailable.
+    const QString agyPath = Provider::findCliExecutable("agy", {
+        QDir::homePath() + "/.gemini/antigravity-cli/bin",
+        "/usr/lib/antigravity-cli",
+    });
+    if (!agyPath.isEmpty()) {
+        fetchFromAgyCli(agyPath);
+        return;
+    }
+
     detectProcess();
+}
+
+void AntigravityProvider::fetchFromAgyCli(const QString &agyPath) {
+    QProcess *process = new QProcess(this);
+    QTimer *timeout = new QTimer(process);
+    timeout->setSingleShot(true);
+
+    QPointer<QProcess> procPtr(process);
+    connect(timeout, &QTimer::timeout, this, [this, procPtr]() {
+        if (!procPtr) return;
+        qWarning() << "AntigravityProvider: agy usage --json timed out, falling back to process probe";
+        procPtr->disconnect(this);
+        procPtr->kill();
+        procPtr->deleteLater();
+        detectProcess();
+    });
+
+    connect(process, &QProcess::errorOccurred, this, [this, process, timeout](QProcess::ProcessError error) {
+        timeout->stop();
+        qWarning() << "AntigravityProvider: agy CLI process error" << error << "- falling back to process probe";
+        process->disconnect(this);
+        process->deleteLater();
+        detectProcess();
+    });
+
+    connect(process, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+            this, [this, process, timeout](int exitCode, QProcess::ExitStatus status) {
+        timeout->stop();
+        const QByteArray stdoutData = process->readAllStandardOutput();
+        const QByteArray stderrData = process->readAllStandardError().trimmed();
+        process->deleteLater();
+
+        if (status == QProcess::NormalExit && exitCode == 0) {
+            UsageSnapshot snap;
+            if (parseAgyUsageJson(stdoutData, snap)) {
+                qDebug() << "AntigravityProvider: Fetched limits via agy CLI. Count:" << snap.limits.size();
+                setSnapshot(snap);
+                setState(ProviderState::Active);
+                m_isFetching = false;
+                return;
+            }
+            qWarning() << "AntigravityProvider: Could not parse agy usage JSON, falling back to process probe";
+        } else {
+            qWarning() << "AntigravityProvider: agy usage --json failed (exit" << exitCode << "):" << stderrData;
+        }
+
+        detectProcess();
+    });
+
+    timeout->start(15000);
+    process->start(agyPath, {"usage", "--json"});
+}
+
+bool AntigravityProvider::parseAgyUsageJson(const QByteArray &jsonBytes, UsageSnapshot &snapshot) {
+    QJsonParseError parseError;
+    const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &parseError);
+    if (parseError.error != QJsonParseError::NoError || !doc.isObject()) {
+        return false;
+    }
+
+    const QJsonObject root = doc.object();
+    const QJsonArray groups = root.value("command").toObject()
+                                  .value("data").toObject()
+                                  .value("groups").toArray();
+    if (groups.isEmpty()) {
+        return false;
+    }
+
+    snapshot.timestamp = QDateTime::currentDateTime();
+    snapshot.limits.clear();
+
+    auto shortGroupName = [](const QString &rawName) -> QString {
+        const QString lower = rawName.toLower();
+        if (lower.contains("gemini")) return "Gemini";
+        if (lower.contains("claude") && lower.contains("gpt")) return "Claude/GPT";
+        if (lower.contains("claude")) return "Claude";
+        return rawName;
+    };
+
+    auto windowRank = [](const QString &window) -> int {
+        const QString lower = window.toLower();
+        if (lower == "5h" || lower == "session") return 0;
+        if (lower == "weekly") return 1;
+        return 2;
+    };
+
+    auto windowLabel = [](const QString &groupShort, const QString &window, const QString &bucketName) -> QString {
+        const QString lower = window.toLower();
+        if (lower == "5h") return QString("%1 (5h)").arg(groupShort);
+        if (lower == "weekly") return QString("%1 (Weekly)").arg(groupShort);
+        if (!bucketName.isEmpty()) return QString("%1 (%2)").arg(groupShort, bucketName);
+        return groupShort;
+    };
+
+    for (const QJsonValue &groupVal : groups) {
+        const QJsonObject groupObj = groupVal.toObject();
+        const QString groupShort = shortGroupName(groupObj.value("name").toString());
+        const QJsonArray buckets = groupObj.value("buckets").toArray();
+
+        struct ParsedBucket {
+            int rank;
+            UsageLimit limit;
+        };
+        QList<ParsedBucket> parsedBuckets;
+
+        for (const QJsonValue &bucketVal : buckets) {
+            const QJsonObject bucketObj = bucketVal.toObject();
+            if (bucketObj.value("disabled").toBool(false)) continue;
+            if (!bucketObj.contains("remaining_fraction") || bucketObj.value("remaining_fraction").isNull()) {
+                continue;
+            }
+
+            const double remaining = bucketObj.value("remaining_fraction").toDouble();
+            const QString window = bucketObj.value("window").toString();
+            const QString bucketName = bucketObj.value("name").toString();
+            const QString resetTime = bucketObj.value("reset_time").toString();
+
+            UsageLimit limit;
+            limit.label = windowLabel(groupShort, window, bucketName);
+            limit.used = qBound(0.0, (1.0 - remaining) * 100.0, 100.0);
+            limit.total = 100.0;
+            limit.unit = "%";
+            if (!resetTime.isEmpty()) {
+                limit.resetDescription = Provider::formatResetDuration(
+                    QDateTime::fromString(resetTime, Qt::ISODate));
+            }
+            parsedBuckets.append({windowRank(window), limit});
+        }
+
+        std::stable_sort(parsedBuckets.begin(), parsedBuckets.end(),
+                         [](const ParsedBucket &a, const ParsedBucket &b) {
+                             return a.rank < b.rank;
+                         });
+
+        for (const auto &pb : parsedBuckets) {
+            snapshot.limits.append(pb.limit);
+        }
+    }
+
+    return !snapshot.limits.isEmpty();
 }
 
 void AntigravityProvider::detectProcess() {
@@ -295,22 +452,9 @@ void AntigravityProvider::onUserStatusReply(QNetworkReply *reply) {
             UsageLimit limit;
             limit.label = displayName;
             limit.total = 100.0;
-            limit.used = (1.0 - found[idx].remaining) * 100.0;
-            QDateTime resetDt = QDateTime::fromString(found[idx].resetTime, Qt::ISODate);
-            if (resetDt.isValid()) {
-                qint64 secsLeft = QDateTime::currentDateTimeUtc().secsTo(resetDt);
-                if (secsLeft > 0) {
-                    int days = secsLeft / 86400;
-                    int hours = (secsLeft % 86400) / 3600;
-                    int mins = (secsLeft % 3600) / 60;
-                    if (days > 0)
-                        limit.resetDescription = QString("Resets in %1d %2h").arg(days).arg(hours);
-                    else if (hours > 0)
-                        limit.resetDescription = QString("Resets in %1h %2m").arg(hours).arg(mins);
-                    else
-                        limit.resetDescription = QString("Resets in %1m").arg(mins);
-                }
-            }
+            limit.used = qBound(0.0, (1.0 - found[idx].remaining) * 100.0, 100.0);
+            limit.resetDescription = Provider::formatResetDuration(
+                QDateTime::fromString(found[idx].resetTime, Qt::ISODate));
             snap.limits.append(limit);
         }
     };

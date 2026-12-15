@@ -33,6 +33,8 @@ private:
     bool m_isFetching;
 
     // Helper steps
+    void fetchFromAgyCli(const QString &agyPath);
+    bool parseAgyUsageJson(const QByteArray &jsonBytes, UsageSnapshot &snapshot);
     void detectProcess();
     void findPorts(const ProcessInfo &info);
     void probePorts(const QList<int> &ports, const ProcessInfo &info);

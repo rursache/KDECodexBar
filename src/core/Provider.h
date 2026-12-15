@@ -53,6 +53,10 @@ public:
     // Abstract method to be implemented by specific strategies
     virtual void refresh() = 0;
 
+    // Shared helpers for providers
+    static QString formatResetDuration(const QDateTime &resetDt);
+    static QString findCliExecutable(const QString &name, const QStringList &extraDirs = {});
+
 signals:
     void dataChanged();
     void stateChanged(ProviderState newState);

@@ -11,6 +11,7 @@
 // Extracted from Gemini CLI bundle
 static const QString kClientId = "681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com";
 static const QString kClientSecret = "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";
+static const QString kLoadCodeAssistEndpoint = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 static const QString kQuotaEndpoint = "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
 static const QString kTokenEndpoint = "https://oauth2.googleapis.com/token";
 
@@ -28,12 +29,15 @@ void GeminiProvider::refresh() {
         return;
     }
 
+    m_projectId.clear();
+    m_consumerTierUnsupported = false;
+
     qint64 now = QDateTime::currentMSecsSinceEpoch();
     // Refresh if expired or expiring soon (within 5 minutes)
     if (m_creds.expiryDateMs > 0 && now > (m_creds.expiryDateMs - 300000)) {
         refreshAccessToken();
     } else {
-        fetchQuota();
+        loadCodeAssist();
     }
 }
 
@@ -119,7 +123,51 @@ void GeminiProvider::onTokenRefreshReply(QNetworkReply *reply) {
     QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
     saveCredentials(doc.object());
     
-    // Retry fetch
+    // Retry fetch via loadCodeAssist -> retrieveUserQuota
+    loadCodeAssist();
+}
+
+void GeminiProvider::loadCodeAssist() {
+    QUrl url(kLoadCodeAssistEndpoint);
+    QNetworkRequest request(url);
+    request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
+    request.setRawHeader("Authorization", ("Bearer " + m_creds.accessToken).toUtf8());
+
+    QJsonObject meta;
+    meta["ideType"] = "IDE_UNSPECIFIED";
+    meta["platform"] = "PLATFORM_UNSPECIFIED";
+    meta["pluginType"] = "GEMINI";
+
+    QJsonObject body;
+    body["metadata"] = meta;
+
+    QNetworkReply *reply = m_nam->post(request, QJsonDocument(body).toJson(QJsonDocument::Compact));
+    connect(reply, &QNetworkReply::finished, this, [this, reply]() {
+        onLoadCodeAssistReply(reply);
+    });
+}
+
+void GeminiProvider::onLoadCodeAssistReply(QNetworkReply *reply) {
+    reply->deleteLater();
+
+    if (reply->error() == QNetworkReply::NoError) {
+        const QJsonObject root = QJsonDocument::fromJson(reply->readAll()).object();
+        const QJsonValue projectVal = root.value("cloudaicompanionProject");
+        if (projectVal.isString() && !projectVal.toString().isEmpty()) {
+            m_projectId = projectVal.toString();
+        } else if (projectVal.isObject()) {
+            m_projectId = projectVal.toObject().value("id").toString();
+        }
+
+        const QJsonArray ineligible = root.value("ineligibleTiers").toArray();
+        for (const QJsonValue &tierVal : ineligible) {
+            if (tierVal.toObject().value("reasonCode").toString() == "UNSUPPORTED_CLIENT") {
+                m_consumerTierUnsupported = true;
+                break;
+            }
+        }
+    }
+
     fetchQuota();
 }
 
@@ -128,95 +176,106 @@ void GeminiProvider::fetchQuota() {
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::ContentTypeHeader, "application/json");
     request.setRawHeader("Authorization", ("Bearer " + m_creds.accessToken).toUtf8());
-    
-    // Empty JSON body usually works, but we could add project ID if we wanted to be strict
-    QByteArray body = "{}";
-    
+
+    QJsonObject payload;
+    if (!m_projectId.isEmpty()) {
+        payload["project"] = m_projectId;
+    }
+    const QByteArray body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+
     QNetworkReply *reply = m_nam->post(request, body);
     connect(reply, &QNetworkReply::finished, this, [this, reply](){ onQuotaReply(reply); });
 }
 
 void GeminiProvider::onQuotaReply(QNetworkReply *reply) {
     reply->deleteLater();
-    
+
     if (reply->error() != QNetworkReply::NoError) {
-        qDebug() << "GeminiProvider: Quota fetch failed:" << reply->errorString();
-        // If 401, maybe force refresh next time?
-        if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 401) {
-             m_creds.expiryDateMs = 0; // Force refresh
+        const int statusCode = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+        if (statusCode == 403 && m_consumerTierUnsupported) {
+            qWarning() << "GeminiProvider: Consumer Gemini CLI OAuth is no longer supported by Google; use the Antigravity provider (agy) instead.";
+        } else {
+            qDebug() << "GeminiProvider: Quota fetch failed:" << reply->errorString();
+        }
+        // If 401, force refresh next time
+        if (statusCode == 401) {
+            m_creds.expiryDateMs = 0;
         }
         setState(ProviderState::Error);
         return;
     }
-    
+
     QJsonDocument doc = QJsonDocument::fromJson(reply->readAll());
     QJsonObject root = doc.object();
     QJsonArray buckets = root.value("buckets").toArray();
-    
+
     UsageSnapshot snap;
+    snap.timestamp = QDateTime::currentDateTime();
     snap.limits.clear();
-    
-    // Map interesting models
-    // We want to group by model, keeping the lowest fraction (highest usage)
-    // Structure: buckets: [{ modelId: "...", remainingFraction: 0.x, ... }]
-    
+
+    // Group by model, keeping the lowest fraction (highest usage)
     struct LimitInfo {
         double usedPct;
         QString resetTime;
     };
     QMap<QString, LimitInfo> modelUsage;
-    
+
     for (const QJsonValue &v : buckets) {
         QJsonObject b = v.toObject();
         QString modelId = b.value("modelId").toString();
         if (modelId.isEmpty() || !b.contains("remainingFraction")) continue;
-        
+
         double fraction = b.value("remainingFraction").toDouble();
-        double used = (1.0 - fraction) * 100.0;
-        
+        double used = qBound(0.0, (1.0 - fraction) * 100.0, 100.0);
+
         // Keep the WORST usage per model (highest used %)
         if (!modelUsage.contains(modelId) || used > modelUsage[modelId].usedPct) {
             modelUsage[modelId] = { used, b.value("resetTime").toString() };
         }
     }
-    
-    // Filter for targets
-    // User requested Pro first, then Flash
-    QStringList targets = {"gemini-2.5-pro", "gemini-2.5-flash"};
-    
-    for (const QString &target : targets) {
-        UsageLimit limit;
-        if (target.contains("flash")) limit.label = "Flash";
-        else if (target.contains("pro")) limit.label = "Pro";
-        else limit.label = target;
-        
-        limit.total = 100.0;
-        limit.resetDescription = "";
 
-        if (modelUsage.contains(target)) {
-            limit.used = modelUsage[target].usedPct;
-            QDateTime resetDt = QDateTime::fromString(modelUsage[target].resetTime, Qt::ISODate);
-            if (resetDt.isValid()) {
-                qint64 secsLeft = QDateTime::currentDateTimeUtc().secsTo(resetDt);
-                if (secsLeft > 0) {
-                    int days = secsLeft / 86400;
-                    int hours = (secsLeft % 86400) / 3600;
-                    int mins = (secsLeft % 3600) / 60;
-                    if (days > 0)
-                        limit.resetDescription = QString("Resets in %1d %2h").arg(days).arg(hours);
-                    else if (hours > 0)
-                        limit.resetDescription = QString("Resets in %1h %2m").arg(hours).arg(mins);
-                    else
-                        limit.resetDescription = QString("Resets in %1m").arg(mins);
+    auto appendSummary = [&](const QString &label, const QString &filterSubstring) -> bool {
+        bool matched = false;
+        LimitInfo worst = { -1.0, {} };
+        for (auto it = modelUsage.cbegin(); it != modelUsage.cend(); ++it) {
+            if (it.key().contains(filterSubstring, Qt::CaseInsensitive)) {
+                if (!matched || it.value().usedPct > worst.usedPct) {
+                    worst = it.value();
+                    matched = true;
                 }
             }
-        } else {
-            // Force include even if 0 usage / empty response
-            limit.used = 0.0;
         }
+        if (!matched) return false;
+
+        UsageLimit limit;
+        limit.label = label;
+        limit.used = worst.usedPct;
+        limit.total = 100.0;
+        limit.unit = "%";
+        limit.resetDescription = Provider::formatResetDuration(
+            QDateTime::fromString(worst.resetTime, Qt::ISODate));
         snap.limits.append(limit);
+        return true;
+    };
+
+    // Prefer Pro first, then Flash (matching any Gemini version such as 2.5 or 3)
+    const bool hasPro = appendSummary("Pro", "pro");
+    const bool hasFlash = appendSummary("Flash", "flash");
+
+    // Fallback: if API returned other model IDs without "pro"/"flash", still show them
+    if (!hasPro && !hasFlash) {
+        for (auto it = modelUsage.cbegin(); it != modelUsage.cend(); ++it) {
+            UsageLimit limit;
+            limit.label = it.key();
+            limit.used = it.value().usedPct;
+            limit.total = 100.0;
+            limit.unit = "%";
+            limit.resetDescription = Provider::formatResetDuration(
+                QDateTime::fromString(it.value().resetTime, Qt::ISODate));
+            snap.limits.append(limit);
+        }
     }
-    
+
     setSnapshot(snap);
     setState(ProviderState::Active);
 }
