@@ -3,15 +3,31 @@
 #include <QJsonObject>
 #include <QJsonArray>
 #include <QCoreApplication>
+#include <QTimeZone>
 #include <QDebug>
 
 CodexProvider::CodexProvider(QObject *parent)
     : Provider(ProviderID::Codex, parent)
 {
+    m_timeout.setSingleShot(true);
+    connect(&m_timeout, &QTimer::timeout, this, [this]() {
+        if (m_internalState == State::Finished || m_internalState == State::Idle) {
+            return;
+        }
+        qWarning() << "CodexProvider: Timed out waiting for app-server response";
+        m_internalState = State::Finished;
+        if (m_process) {
+            m_process->kill();
+            m_process->deleteLater();
+            m_process = nullptr;
+        }
+        setState(ProviderState::Error);
+    });
 }
 
 CodexProvider::~CodexProvider()
 {
+    m_timeout.stop();
     if (m_process) {
         m_process->kill();
         m_process->deleteLater();
@@ -25,11 +41,23 @@ void CodexProvider::refresh()
         return;
     }
 
+    const QString program = Provider::findCliExecutable("codex");
+    if (program.isEmpty()) {
+        qWarning() << "CodexProvider: codex executable not found";
+        setState(ProviderState::Error);
+        return;
+    }
+
     if (m_process) {
+        m_process->disconnect(this);
+        if (m_process->state() != QProcess::NotRunning) {
+            m_process->kill();
+        }
         m_process->deleteLater();
         m_process = nullptr;
     }
 
+    m_buffer.clear();
     m_process = new QProcess(this);
     connect(m_process, &QProcess::started, this, &CodexProvider::onProcessStarted);
     connect(m_process, &QProcess::readyReadStandardOutput, this, &CodexProvider::onReadyReadStandardOutput);
@@ -37,17 +65,13 @@ void CodexProvider::refresh()
     connect(m_process, &QProcess::errorOccurred, this, &CodexProvider::onProcessError);
 
     m_internalState = State::Starting;
-    setState(ProviderState::Active); 
-    // We could set a Loading state if we had one, but Active is fine.
-    
-    // Command from macOS: codex -s read-only -a untrusted app-server
-    QString program = "codex";
+    setState(ProviderState::Active);
+    m_timeout.start(15000);
+
+    // Note: recent codex-cli removed "-a untrusted" in favor of "never" / "on-request"
     QStringList arguments;
-    arguments << "-s" << "read-only" << "-a" << "untrusted" << "app-server";
-    
-    // TODO: Ideally resolve 'codex' path similar to macOS BinaryLocator
-    // For now rely on PATH.
-    
+    arguments << "-s" << "read-only" << "-a" << "never" << "app-server";
+
     m_process->start(program, arguments);
 }
 
@@ -132,37 +156,58 @@ void CodexProvider::handleRpcResult(int id, const QJsonValue &result)
         
     } else if (id == m_fetchLimitsId) {
         // Parse rate limits
-        // Response structure: { rateLimits: { primary: {...}, secondary: {...}, credits: {...} } }
+        // Response structure: { rateLimits: { primary: {...}, secondary: {...}|null, credits: {...} } }
         UsageSnapshot snapshot;
         snapshot.timestamp = QDateTime::currentDateTime();
-        
+
         QJsonObject root = result.toObject(); // "result" value passed in
         QJsonObject rateLimits = root["rateLimits"].toObject();
-        
+
         // Helper to parse window
         auto parseWindow = [](const QString &label, const QJsonObject &win) -> UsageLimit {
             UsageLimit limit;
             limit.label = label;
             if (win.isEmpty()) return limit;
-            
+
             double usedPercent = win["usedPercent"].toDouble();
             limit.used = usedPercent;
-            limit.total = 100.0; 
+            limit.total = 100.0;
             limit.unit = "%";
-            limit.resetDescription = win["resetDescription"].toString();
+            if (win.contains("resetsAt") && !win["resetsAt"].isNull()) {
+                const qint64 resetsAtSecs = static_cast<qint64>(win["resetsAt"].toDouble());
+                if (resetsAtSecs > 0) {
+                    const QDateTime resetDt = QDateTime::fromSecsSinceEpoch(resetsAtSecs, QTimeZone::utc());
+                    limit.resetDescription = Provider::formatResetDuration(resetDt);
+                }
+            }
+            if (limit.resetDescription.isEmpty()) {
+                limit.resetDescription = win["resetDescription"].toString();
+            }
             return limit;
         };
-        
-        snapshot.limits.append(parseWindow("Session", rateLimits["primary"].toObject()));
-        snapshot.limits.append(parseWindow("Weekly", rateLimits["secondary"].toObject()));
-        
+
+        const QJsonObject primary = rateLimits["primary"].toObject();
+        const QJsonObject secondary = rateLimits["secondary"].toObject();
+
+        if (!primary.isEmpty()) {
+            QString primaryLabel = "Session";
+            if (secondary.isEmpty() && primary["windowDurationMins"].toInt() >= 7200) {
+                primaryLabel = "Weekly";
+            }
+            snapshot.limits.append(parseWindow(primaryLabel, primary));
+        }
+        if (!secondary.isEmpty()) {
+            snapshot.limits.append(parseWindow("Weekly", secondary));
+        }
+
         qDebug() << "CodexProvider: Fetched limits. Count:" << snapshot.limits.size();
 
+        m_timeout.stop();
         setSnapshot(snapshot);
         setState(ProviderState::Active);
-        
+
         m_internalState = State::Finished;
-        
+
         // Done for this refresh cycle
         m_process->terminate();
     }
@@ -189,20 +234,24 @@ void CodexProvider::sendNotification(const QString &method, const QJsonObject &p
 
 void CodexProvider::onProcessFinished(int exitCode, QProcess::ExitStatus exitStatus)
 {
-    Q_UNUSED(exitCode);
+    m_timeout.stop();
     // If we already finished logically (e.g. successful fetch), ignore the exit status of the killed process
     if (m_internalState == State::Finished) return;
 
     m_internalState = State::Finished;
+    const QByteArray errOut = m_process ? m_process->readAllStandardError().trimmed() : QByteArray();
     if (exitStatus == QProcess::CrashExit) {
-         qWarning() << "CodexProvider: Process crashed";
-         setState(ProviderState::Error);
+        qWarning() << "CodexProvider: Process crashed" << errOut;
+        setState(ProviderState::Error);
+    } else if (exitCode != 0) {
+        qWarning() << "CodexProvider: Process exited with code" << exitCode << errOut;
+        setState(ProviderState::Error);
     }
-    // else normal exit
 }
 
 void CodexProvider::onProcessError(QProcess::ProcessError error)
 {
+    m_timeout.stop();
     // If we're done, ignore errors (like Crashed due to terminate())
     if (m_internalState == State::Finished) return;
 

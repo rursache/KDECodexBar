@@ -15,6 +15,7 @@ public:
     void refresh() override;
 
 private slots:
+    void onLoadCodeAssistReply(QNetworkReply *reply);
     void onQuotaReply(QNetworkReply *reply);
     void onTokenRefreshReply(QNetworkReply *reply);
 
@@ -25,6 +26,7 @@ private:
         qint64 expiryDateMs = 0; // Epoch ms
     };
 
+    void loadCodeAssist();
     void fetchQuota();
     bool loadCredentials();
     void refreshAccessToken();
@@ -32,5 +34,7 @@ private:
 
     QNetworkAccessManager *m_nam;
     OAuthCredentials m_creds;
+    QString m_projectId;
     bool m_isRefreshing = false;
+    bool m_consumerTierUnsupported = false;
 };

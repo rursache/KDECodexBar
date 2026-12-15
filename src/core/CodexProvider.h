@@ -2,6 +2,7 @@
 
 #include "Provider.h"
 #include <QProcess>
+#include <QTimer>
 #include <QVariant>
 #include <QJsonObject>
 
@@ -27,6 +28,7 @@ private:
     void handleRpcResult(int id, const QJsonValue &result);
 
     QProcess *m_process = nullptr;
+    QTimer m_timeout;
     int m_nextId = 1;
     QByteArray m_buffer;
     

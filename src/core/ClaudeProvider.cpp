@@ -26,16 +26,7 @@ void ClaudeProvider::refresh() {
     if (m_fetching) return;
 
     // Find claude binary — desktop launches may have a limited PATH
-    QString claudePath = QStandardPaths::findExecutable("claude");
-    if (claudePath.isEmpty()) {
-        const QStringList extraPaths = {
-            QDir::homePath() + "/.local/bin",
-            QDir::homePath() + "/.npm/bin",
-            "/opt/claude-code/bin",
-            "/usr/local/bin",
-        };
-        claudePath = QStandardPaths::findExecutable("claude", extraPaths);
-    }
+    QString claudePath = Provider::findCliExecutable("claude", {"/opt/claude-code/bin"});
     if (claudePath.isEmpty()) {
         setState(ProviderState::Error);
         emit dataChanged();
